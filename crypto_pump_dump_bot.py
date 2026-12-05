@@ -120,14 +120,14 @@ def pct(a, b):
 
 
 def fp(x):
-    """Price format."""
+    """Price format - coin ki price ke hisaab se sahi decimals (5 significant digits)."""
     if x is None:
         return "-"
     if x >= 1000:
         return f"{x:,.2f}"
-    if x >= 1:
-        return f"{x:.4f}".rstrip("0").rstrip(".")
-    return f"{x:.8f}".rstrip("0").rstrip(".")
+    import math
+    dec = max(2, 4 - math.floor(math.log10(abs(x)))) if x else 2
+    return f"{x:.{dec}f}".rstrip("0").rstrip(".")
 
 
 def fusd(x):
