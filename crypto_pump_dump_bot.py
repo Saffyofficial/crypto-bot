@@ -80,6 +80,14 @@ CD_IGN, CD_SETUP, CD_PRE = 30, 45, 120      # cooldown minutes
 TRACK_MIN = 60
 HEARTBEAT_H = 9
 
+# MEXC pe US stocks / ETF ke futures bhi hain - crypto nahi, is liye skip
+NON_CRYPTO = set(os.getenv("EXCLUDE", "").upper().split(",")) | {
+    "SOXS", "SOXL", "TQQQ", "SQQQ", "SPY", "QQQ", "TSLA", "NVDA", "AAPL", "MSTR", "COIN",
+    "HOOD", "AMZN", "GOOGL", "GOOG", "META", "MSFT", "NFLX", "AMD", "INTC", "PLTR", "BABA",
+    "CRCL", "GME", "AMC", "SMCI", "AVGO", "ORCL", "UBER", "SPXL", "SPXS", "TSLL", "NVDL",
+    "MSTU", "MSTZ", "CONL", "IBIT", "GLD", "SLV", "USO", "XAU", "XAG", "SILVER", "GOLD",
+    "CRWV", "ARM", "TSM", "ASML", "MU", "QCOM", "DIS", "NKE", "V", "MA", "JPM", "BAC"}
+
 PKT = timezone(timedelta(hours=5))
 UA = {"User-Agent": "Mozilla/5.0 (SafdarCryptoBot/4.0)"}
 
@@ -197,9 +205,16 @@ class Mexc:
     def tickers(self):
         return self.api("/api/v1/contract/ticker") or []
 
-    def contract_sizes(self):
+    def contract_info(self):
+        """contract size + jo contracts stock/ETF/commodity lagte hain unki list."""
         d = self.api("/api/v1/contract/detail") or []
-        return {x["symbol"]: float(x.get("contractSize") or 1) for x in d}
+        sizes, non_crypto = {}, set()
+        for x in d:
+            sizes[x["symbol"]] = float(x.get("contractSize") or 1)
+            blob = json.dumps(x).lower()
+            if any(w in blob for w in ('"stock', 'stock"', ' etf', 'etf"', '"etf', 'equity', 'nasdaq', 'nyse')):
+                non_crypto.add(x["symbol"])
+        return sizes, non_crypto
 
     def klines(self, sym, interval, n):
         sec = 60 if interval == "Min1" else 300
@@ -456,8 +471,9 @@ def check_taiyari(sym, k1, book, snaps, fr, now):
     # sirf wall-pull ho aur koi confirmation na ho -> skip (spoof ho sakta hai)
     if (oi15 is None or oi15 < PRE_OI15) and max(bull, bear) < 3:
         return None
-    lean = ("UPAR (PUMP) 🟢" if bull - bear >= 2 else
-            "NEECHE (DUMP) 🔴" if bear - bull >= 2 else "Clear nahi ⚪")
+    if abs(bull - bear) < 2:
+        return None                           # direction clear nahi = kaam ka nahi
+    lean = "UPAR (PUMP) 🟢" if bull > bear else "NEECHE (DUMP) 🔴"
     base = closed[-60:]
     hi, lo = max(x[2] for x in base), min(x[3] for x in base)
     coin = sym.replace("_", "")
@@ -489,7 +505,7 @@ def features5(closed, live_price, slot_end):
     lo, hi = min(x[3] for x in hist), max(x[2] for x in hist)
     widths = [bb_width(closes[:k]) for k in range(len(closes) - 120, len(closes) + 1)]
     return {
-        "o": w[1], "c": w[4], "h": w[2], "l": w[3],
+        "o": w[1], "c": w[4], "h": w[2], "l": w[3], "vol": w[5],
         "t0": w[0], "t1": w[0] + 300,
         "move_1h": pct(closed[i1 - 12][4], w[4]),
         "hi": hi, "lo": lo,
@@ -536,10 +552,13 @@ def find_order_block(pre, a, avg5, bull):
 def check_setups5(sym, f, book, oi1h, fr, btc):
     bull, bear, ev_b, ev_s = [], [], [], []
     rng = f["h"] - f["l"]
-    if f["l"] < f["lo"] and f["c"] > f["lo"] and rng and (f["c"] - f["l"]) / rng >= 0.6:
+    vol_ok = f["vol"] >= 1.5 * f["avg5"]
+    if (f["l"] < f["lo"] and f["c"] > f["lo"] and rng and (f["c"] - f["l"]) / rng >= 0.6
+            and f["eq_lows"] >= 2 and vol_ok and f["move_1h"] > -3):
         eq = f" ({f['eq_lows']} equal lows)" if f["eq_lows"] >= 2 else ""
         bull.append((2, f"Liquidity SWEEP: 3h low {fp(f['lo'])}{eq} ke stops liye, wapas upar close")); ev_b.append("SWEEP")
-    if f["h"] > f["hi"] and f["c"] < f["hi"] and rng and (f["h"] - f["c"]) / rng >= 0.6:
+    if (f["h"] > f["hi"] and f["c"] < f["hi"] and rng and (f["h"] - f["c"]) / rng >= 0.6
+            and f["eq_highs"] >= 2 and vol_ok and f["move_1h"] < 3):
         eq = f" ({f['eq_highs']} equal highs)" if f["eq_highs"] >= 2 else ""
         bear.append((2, f"Liquidity SWEEP: 3h high {fp(f['hi'])}{eq} ke stops liye, wapas neeche close")); ev_s.append("SWEEP")
     ob = find_order_block(f["pre"], f["atr"], f["avg5"], True)
@@ -579,7 +598,9 @@ def check_setups5(sym, f, book, oi1h, fr, btc):
             out.append(make_setup_alert(sym, f, book, side, score, lst, evs, btc))
     if not out and f["squeeze_now"] and oi1h is not None and oi1h >= OI_UP and abs(f["move_1h"]) <= 1.0:
         lb, ls = sum(p for p, _ in bull), sum(p for p, _ in bear)
-        lean = "UPAR (PUMP) 🟢" if lb - ls >= 2 else "NEECHE (DUMP) 🔴" if ls - lb >= 2 else "Clear nahi ⚪"
+        lean = "UPAR (PUMP) 🟢" if lb - ls >= 2 else "NEECHE (DUMP) 🔴" if ls - lb >= 2 else None
+        if not lean:
+            return out
         coin = sym.replace("_", "")
         out.append({"key": f"{sym}:PRE", "score": 5, "cool": CD_PRE, "track": None, "text": (
             f"🟡 TAIYARI (SQUEEZE) - {coin}\n"
@@ -597,7 +618,7 @@ def make_setup_alert(sym, f, book, side, score, reasons, evs, btc):
     coin = sym.replace("_", "")
     title = "LIQUIDITY SWEEP" if "SWEEP" in evs else "ORDER BLOCK"
     entry = f["live"]
-    buf = 0.15 * f["atr"]
+    buf = 0.5 * f["atr"]                      # stop thora door - wick se bach jaye
     sl = (f["l"] - buf) if up else (f["h"] + buf)
     risk = abs(entry - sl) or entry * 0.005
     if up:
@@ -702,7 +723,9 @@ def day_stats(state, now):
         if st.get("day"):
             state["yday"] = dict(st)          # kal ka result heartbeat ke liye
         st.clear()
-        st.update({"day": day, "alerts": 0, "win": 0, "loss": 0, "flat": 0})
+        st["day"] = day
+    for k in ("alerts", "win", "loss", "flat"):
+        st.setdefault(k, 0)                   # purane version ki state se crash na ho
     return st
 
 
@@ -710,7 +733,9 @@ def day_stats(state, now):
 def track_results(state, k1map, now):
     keep = []
     st = day_stats(state, now)
-    for o in state["open"]:
+    todo = state["open"]
+    state["open"] = []                        # pehle hata do, taake result 2 baar na jaye
+    for o in todo:
         k = k1map.get(o["sym"])
         res = None
         if k:
@@ -738,7 +763,7 @@ def track_results(state, k1map, now):
             st["flat"] += 1
         else:
             keep.append(o)
-    state["open"] = keep
+    state["open"] = keep + state["open"]
 
 
 # ======================= SCAN =======================
@@ -746,16 +771,22 @@ class Runner:
     def __init__(self, state):
         self.state = state
         self.ex = Mexc()
-        self.syms, self.tmap, self.sizes = [], {}, {}
+        self.syms, self.tmap, self.sizes, self.non_crypto = [], {}, {}, set()
         self.k5, self.last5 = {}, 0
         self.list_ts = 0
         self.fails = 0
 
     def refresh_list(self, tick):
+        if not self.sizes:
+            try:
+                self.sizes, self.non_crypto = self.ex.contract_info()
+            except Exception as e:
+                print("contract info fail:", e)
         rows = []
         for t in tick:
             s = t.get("symbol", "")
-            if s.endswith("_USDT") and "STOCK" not in s:
+            if (s.endswith("_USDT") and "STOCK" not in s
+                    and s[:-5] not in NON_CRYPTO and s not in self.non_crypto):
                 amt = float(t.get("amount24") or 0)
                 if amt >= MIN_QUOTE_VOL:
                     rows.append((amt, s))
@@ -763,11 +794,6 @@ class Runner:
         self.syms = [s for _, s in rows[:TOP_N]]
         if "BTC_USDT" not in self.syms:
             self.syms.insert(0, "BTC_USDT")
-        if not self.sizes:
-            try:
-                self.sizes = self.ex.contract_sizes()
-            except Exception as e:
-                print("contract sizes fail:", e)
         self.list_ts = time.time()
 
     def scan(self):
