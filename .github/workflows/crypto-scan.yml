@@ -1,13 +1,17 @@
 name: Crypto MEXC Scanner
+
+# cron-job.org har 10 min trigger karta hai. Har run ~9.5 min tak har 60 sec scan karta hai.
 on:
   workflow_dispatch:
+
 concurrency:
   group: crypto-scan
   cancel-in-progress: false
+
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,13 +22,14 @@ jobs:
           path: state.json
           key: crypto-state-${{ github.run_id }}
           restore-keys: crypto-state-
-      - name: Run scanner
+      - name: Run scanner (real-time loop)
         run: python3 crypto_pump_dump_bot.py
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TOP_N: "60"
+          TOP_N: "50"
           RUN_EVERY_MIN: "10"
+          SCAN_EVERY: "60"
       - name: Save state
         if: always()
         uses: actions/cache/save@v4
